@@ -17,6 +17,7 @@ using Newtonsoft.Json;
 using System.Collections.Concurrent;
 using System.Threading.RateLimiting;
 using System.Diagnostics;
+using System.Collections.Generic;
 
 namespace Coflnet.Sky.Proxy.Services;
 
@@ -24,6 +25,7 @@ public class HypixelBackgroundService : BackgroundService
 {
     private Prometheus.Counter consumeCount = Prometheus.Metrics.CreateCounter("sky_proxy_ah_update_request", "How many messages were consumed");
     private Prometheus.Counter requestCount = Prometheus.Metrics.CreateCounter("sky_proxy_ah_update_start", "How many requests were started");
+    private Prometheus.Counter budgetSkipCount = Prometheus.Metrics.CreateCounter("sky_proxy_ah_update_budget_skipped", "How many hints were skipped because the request limit was reached");
     private Prometheus.Counter successCount = Prometheus.Metrics.CreateCounter("sky_proxy_ah_update_success", "How many time successful update happened");
     private IConfiguration config;
     private ILogger<HypixelBackgroundService> logger;
@@ -32,6 +34,12 @@ public class HypixelBackgroundService : BackgroundService
     private MissingChecker missingChecker;
     private Coflnet.Sky.Kafka.KafkaCreator kafkaCreator;
     private ActivitySource activitySource;
+    private CancelledAuctionDetector cancelledDetector;
+    private RequestBudget budget;
+    private RequestLimitOptions limits;
+    private ListingFollowUp followUp;
+    private HintBudgetGate hintGate;
+    private DateTime lastRefusedLog;
     /// <summary>
     /// Auction producer for kafka
     /// </summary>
@@ -43,7 +51,12 @@ public class HypixelBackgroundService : BackgroundService
                                     ConnectionMultiplexer redis,
                                     MissingChecker missingChecker,
                                     Coflnet.Sky.Kafka.KafkaCreator kafkaCreator,
-                                    ActivitySource activitySource)
+                                    ActivitySource activitySource,
+                                    CancelledAuctionDetector cancelledDetector,
+                                    RequestBudget budget,
+                                    ListingFollowUp followUp,
+                                    HintBudgetGate hintGate,
+                                    RequestLimitOptions limits)
     {
         this.config = config;
         this.logger = logger;
@@ -52,6 +65,11 @@ public class HypixelBackgroundService : BackgroundService
         this.missingChecker = missingChecker;
         this.kafkaCreator = kafkaCreator;
         this.activitySource = activitySource;
+        this.cancelledDetector = cancelledDetector;
+        this.budget = budget;
+        this.followUp = followUp;
+        this.hintGate = hintGate;
+        this.limits = limits;
     }
 
     public class Hint
@@ -225,22 +243,25 @@ public class HypixelBackgroundService : BackgroundService
                     logger.LogError($"invalid player for {playerId}");
                     return;
                 }
+                var admission = await hintGate.TryEnter(hint.hintSource, cancel);
+                if (admission != HintAdmission.Granted)
+                {
+                    OnHintNotSent(playerId, hint.hintSource, admission, requestActivity);
+                    return;
+                }
                 requestCount.Inc();
                 Console.WriteLine($"checking {playerId} because of {hint.hintSource}");
-                await missingChecker.UpdatePlayerAuctions(playerId, AuctionProducer, key, new("pre-api", hint.hintSource));
+                var checkStart = DateTime.UtcNow;
+                var checker = CheckerFor(key);
+                var first = await checker.CheckFully(playerId, hint.hintSource);
                 successCount.Inc();
+                _ = followUp.Observe(playerId, first, checkStart, hint.hintSource, checker.FollowUpHandlers(e => ReportKeyProblem(e, key)), stoppingToken);
             }
             catch (Exception e)
             {
                 hadError = true;
                 logger.LogError(e, "error updating auctions");
-                if (e.Message.Contains("Invalid API key"))
-                {
-                    logger.LogInformation($"key `{key.Truncate(10)}` is invalid");
-                    using var scope = scopeFactory.CreateScope();
-                    var keyRetriever = scope.ServiceProvider.GetRequiredService<KeyManager>();
-                    await keyRetriever.InvalidateKey("hypixel", key);
-                }
+                await ReportKeyProblem(e, key);
                 int attempt = hint.Try++;
                 requestActivity?.SetTag("error", "true");
                 if (attempt < 3 && !cancel.IsCancellationRequested)
@@ -253,6 +274,60 @@ public class HypixelBackgroundService : BackgroundService
                 requestActivity?.SetTag("waited", waitTime.ToString());
             }
         }));
+    }
+
+    /// <summary>
+    /// No slot of the request budget: nothing was sent, so no cooldown, retry or error state.
+    /// Only hints that got no slot in time count as skipped, cancelled waits do not.
+    /// </summary>
+    private void OnHintNotSent(string playerId, string hintSource, HintAdmission admission, Activity requestActivity)
+    {
+        if (admission == HintAdmission.Cancelled)
+        {
+            requestActivity?.SetTag("skiped", "cancelled");
+            return;
+        }
+        budgetSkipCount.Inc();
+        requestActivity?.SetTag("skiped", "request limit");
+        if (DateTime.UtcNow - lastRefusedLog < TimeSpan.FromSeconds(10))
+            return;
+        lastRefusedLog = DateTime.UtcNow;
+        logger.LogInformation("request limit reached, skipping hint for {player} from {source}", playerId, hintSource);
+    }
+
+    private PlayerChecker CheckerFor(string key) => new(
+        playerId => missingChecker.GetAuctionOfPlayer(playerId, key),
+        (auctions, source) => missingChecker.ProduceAuctions(AuctionProducer, new("pre-api", source), auctions),
+        DetectCancelled);
+
+    /// <summary>
+    /// Same cancel detection as <see cref="MissingChecker.UpdatePlayerAuctions"/> does, failures are only logged
+    /// </summary>
+    private async Task DetectCancelled(string playerId, IReadOnlyCollection<SaveAuction> list, string hintSource)
+    {
+        if (cancelledDetector == null)
+            return;
+        try
+        {
+            await cancelledDetector.DetectAndProduceAsync(playerId, list, AuctionProducer, hintSource ?? "unknown", CancellationToken.None).ConfigureAwait(false);
+        }
+        catch (Exception e)
+        {
+            logger.LogWarning(e, "cancel detection failed for {player}", playerId);
+        }
+    }
+
+    /// <summary>
+    /// Invalidates the key when the api rejected it, used by the hint path and the follow up checks
+    /// </summary>
+    private async Task ReportKeyProblem(Exception e, string key)
+    {
+        if (!e.Message.Contains("Invalid API key"))
+            return;
+        logger.LogInformation($"key `{key.Truncate(10)}` is invalid");
+        using var scope = scopeFactory.CreateScope();
+        var keyRetriever = scope.ServiceProvider.GetRequiredService<KeyManager>();
+        await keyRetriever.InvalidateKey("hypixel", key);
     }
 
     public async Task<RateLimitLease> GetLeaseFor(string playerId)
@@ -269,6 +344,10 @@ public class HypixelBackgroundService : BackgroundService
         return lease;
     }
 
+    /// <summary>
+    /// Gets a key and validates it with one request while there is none yet (at startup and after an invalidation).
+    /// A key that is already set is returned without a request.
+    /// </summary>
     private async Task<string> GetValidKey(string key)
     {
         using var scope = scopeFactory.CreateScope();
@@ -277,6 +356,11 @@ public class HypixelBackgroundService : BackgroundService
             try
             {
                 key = await keyRetriever.GetKey("hypixel");
+                if (!await budget.Acquire(RequestClass.Other, limits.OtherMaxWait, CancellationToken.None))
+                {
+                    logger.LogInformation("request limit reached, skipping key validation");
+                    return key;
+                }
                 var client = new RestClient("https://api.hypixel.net/");
                 var request = new RestRequest($"punishmentstats", Method.Get);
                 request.AddHeader("API-Key", key);

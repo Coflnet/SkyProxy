@@ -29,7 +29,7 @@ public class KeyManager
     /// <param name="addUses">How many usages to add</param>
     /// <returns></returns>
     /// <exception cref="Coflnet.Sky.Core.CoflnetException"></exception>
-    public async Task<string> GetKey(string provider, int addUses = 0)
+    public virtual async Task<string> GetKey(string provider, int addUses = 0)
     {
         var myIp = await ipRetriever.GetIp();
         var key = await db.ApiKeys.Where(a => a.Party == provider && a.IsValid && a.LastServerIp == myIp).FirstOrDefaultAsync();
@@ -69,7 +69,7 @@ public class KeyManager
     /// <param name="key"></param>
     /// <param name="times"></param>
     /// <returns></returns>
-    public async Task UsedKey(string provider, string key, int times = 1)
+    public virtual async Task UsedKey(string provider, string key, int times = 1)
     {
         var apiKey = await db.ApiKeys.Where(a => a.Party == provider && a.Key == key).FirstOrDefaultAsync();
         await StoreUse(times, apiKey);

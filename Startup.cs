@@ -79,6 +79,12 @@ namespace Coflnet.Sky.Proxy
             services.AddSingleton<Coflnet.Sky.Updater.CancelledAuctionDetector>(sp => new Coflnet.Sky.Updater.CancelledAuctionDetector(
                 new System.Net.Http.HttpClient(), Configuration, sp.GetRequiredService<Microsoft.Extensions.Logging.ILogger<Coflnet.Sky.Updater.CancelledAuctionDetector>>()));
             services.AddSingleton<MissingChecker>();
+            services.AddSingleton(TimeProvider.System);
+            services.AddSingleton(sp => RequestLimitOptions.Load(Configuration, sp.GetRequiredService<Microsoft.Extensions.Logging.ILogger<RequestLimitOptions>>()));
+            services.AddSingleton(sp => FollowUpOptions.Load(Configuration, sp.GetRequiredService<Microsoft.Extensions.Logging.ILogger<FollowUpOptions>>()));
+            services.AddSingleton(sp => new RequestBudget(sp.GetRequiredService<TimeProvider>(), sp.GetRequiredService<RequestLimitOptions>().RequestsPerSecond, sp.GetRequiredService<RequestLimitOptions>().ReservedForHints));
+            services.AddSingleton<HintBudgetGate>();
+            services.AddSingleton<ListingFollowUp>();
             services.AddSingleton<Coflnet.Sky.Kafka.KafkaCreator>();
             services.AddSingleton<ConnectionMultiplexer>(sp =>
             {
