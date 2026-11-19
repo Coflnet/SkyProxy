@@ -33,11 +33,17 @@ public class HintBudgetGate
         this.followUp = followUp;
     }
 
+    /// <summary>
+    /// Rechecks do not wait (by default), every other hint waits up to the hint wait
+    /// </summary>
+    private TimeSpan WaitFor(RequestClass cls) => cls == RequestClass.Recheck ? limits.RecheckMaxWait : limits.HintMaxWait;
+
     public async Task<HintAdmission> TryEnter(string hintSource, CancellationToken stop)
     {
         try
         {
-            var granted = await budget.Acquire(RequestClasses.ForHint(hintSource, followUp), limits.HintMaxWait, stop);
+            var cls = RequestClasses.ForHint(hintSource, followUp);
+            var granted = await budget.Acquire(cls, WaitFor(cls), stop);
             return granted ? HintAdmission.Granted : HintAdmission.Refused;
         }
         catch (OperationCanceledException)

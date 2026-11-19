@@ -127,8 +127,8 @@ public class RequestBudgetTests
     [Test]
     public void ClassOrderIsHintsThenOtherThenFollowUps()
     {
-        Assert.That(new[] { RequestClass.OrdinaryFollowUp, RequestClass.Other, RequestClass.PriorityHint, RequestClass.WatchedFollowUp, RequestClass.Hint }.OrderBy(c => c),
-            Is.EqualTo(new[] { RequestClass.PriorityHint, RequestClass.Hint, RequestClass.Other, RequestClass.WatchedFollowUp, RequestClass.OrdinaryFollowUp }));
+        Assert.That(new[] { RequestClass.OrdinaryFollowUp, RequestClass.Other, RequestClass.PriorityHint, RequestClass.Recheck, RequestClass.WatchedFollowUp, RequestClass.Hint }.OrderBy(c => c),
+            Is.EqualTo(new[] { RequestClass.PriorityHint, RequestClass.Hint, RequestClass.Recheck, RequestClass.Other, RequestClass.WatchedFollowUp, RequestClass.OrdinaryFollowUp }));
     }
 
     [Test]
@@ -421,7 +421,7 @@ public class RequestBudgetTests
     public async Task ConcurrentTakesNeverExceedTheLimit()
     {
         var budget = Build(3);
-        var results = await Task.WhenAll(Enumerable.Range(0, 200).Select(i => Task.Run(() => budget.TryTake((RequestClass)(i % 5)))));
+        var results = await Task.WhenAll(Enumerable.Range(0, 200).Select(i => Task.Run(() => budget.TryTake((RequestClass)(i % 6)))));
         Assert.That(results.Count(r => r), Is.EqualTo(3));
     }
 
@@ -430,7 +430,7 @@ public class RequestBudgetTests
     {
         var log = new List<(RequestClass cls, long at)>();
         var budget = Build(3, 0, log);
-        var tasks = Enumerable.Range(0, 100).Select(i => Task.Run(() => budget.Acquire((RequestClass)(i % 5), TimeSpan.FromSeconds(60), default))).ToArray();
+        var tasks = Enumerable.Range(0, 100).Select(i => Task.Run(() => budget.Acquire((RequestClass)(i % 6), TimeSpan.FromSeconds(60), default))).ToArray();
         await time.RunToEnd(Task.WhenAll(tasks));
         Assert.That(tasks.All(t => t.Result));
         foreach (var start in log.Select(l => l.at))

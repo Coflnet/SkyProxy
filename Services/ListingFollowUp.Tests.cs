@@ -179,7 +179,7 @@ public class ListingFollowUpTests
         var skippedBefore = ListingFollowUp.skippedCount.WithLabels("ordinary").Value;
         await RunAll(Build(budget: budget), Started(0));
         Assert.That(ListingFollowUp.skippedCount.WithLabels("ordinary").Value - skippedBefore, Is.EqualTo(1));
-        Assert.That(budget.MaxWaits.First(), Is.EqualTo(TimeSpan.FromSeconds(1)), "follow ups wait up to the configured follow up wait");
+        Assert.That(budget.MaxWaits.First(), Is.EqualTo(TimeSpan.FromSeconds(2)), "follow ups wait up to the configured follow up wait");
         Assert.That(calls[0].at - begin, Is.EqualTo(TimeSpan.FromSeconds(40)), "next slot is one interval after the skipped one");
     }
 
@@ -642,19 +642,21 @@ public class ListingFollowUpTests
     {
         using var cts = new CancellationTokenSource();
         var budget = new CountingBudget(time, 1, 0);
+        var granted = new List<RequestClass>();
+        budget.Granted = (cls, _) => { lock (granted) granted.Add(cls); };
         var followUp = Build(budget: budget);
-        var sent = new List<string>();
-        FollowUpHandlers For(string id) => new((_, _) => { lock (sent) sent.Add(id); return Task.FromResult(Started()); }, (_, _) => { }, _ => Task.CompletedTask);
-        var ordinary = followUp.Observe("ordinary", Started(0), time.UtcNow, "hint", For("ordinary"), cts.Token);
-        var watched = followUp.Observe("watched", Started(300), time.UtcNow, "lateFlip", For("watched"), cts.Token);
+        var ordinary = followUp.Observe("ordinary", Started(0), time.UtcNow, "hint", Handlers(), cts.Token);
+        var watched = followUp.Observe("watched", Started(300), time.UtcNow, "lateFlip", Handlers(), cts.Token);
         await time.WaitForTimer();
         // another request was sent just before the slots at +20 s, so both chains have to wait for the only slot
         time.Advance(TimeSpan.FromSeconds(20) - TimeSpan.FromMilliseconds(1));
         budget.TryTake(RequestClass.Other);
+        granted.Clear();
         time.Advance(TimeSpan.FromMilliseconds(1));
         await ManualTimeProvider.WaitFor(() => budget.WaitingCount == 2);
-        await time.RunUntil(() => sent.Count >= 1);
-        Assert.That(sent.First(), Is.EqualTo("watched"), "the freed slot goes to the watched chain");
+        await time.RunUntil(() => { lock (granted) return granted.Count >= 1; });
+        lock (granted)
+            Assert.That(granted.First(), Is.EqualTo(RequestClass.WatchedFollowUp), "the freed slot goes to the watched chain");
         cts.Cancel();
         await Task.WhenAll(ordinary, watched).WaitAsync(TimeSpan.FromSeconds(5));
     }

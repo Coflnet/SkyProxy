@@ -38,6 +38,7 @@ public class HypixelBackgroundService : BackgroundService
     private RequestBudget budget;
     private RequestLimitOptions limits;
     private ListingFollowUp followUp;
+    private FollowUpOptions followUpOptions;
     private HintBudgetGate hintGate;
     private DateTime lastRefusedLog;
     /// <summary>
@@ -56,7 +57,8 @@ public class HypixelBackgroundService : BackgroundService
                                     RequestBudget budget,
                                     ListingFollowUp followUp,
                                     HintBudgetGate hintGate,
-                                    RequestLimitOptions limits)
+                                    RequestLimitOptions limits,
+                                    FollowUpOptions followUpOptions)
     {
         this.config = config;
         this.logger = logger;
@@ -70,6 +72,7 @@ public class HypixelBackgroundService : BackgroundService
         this.followUp = followUp;
         this.hintGate = hintGate;
         this.limits = limits;
+        this.followUpOptions = followUpOptions;
     }
 
     public class Hint
@@ -215,6 +218,7 @@ public class HypixelBackgroundService : BackgroundService
                 logger.LogInformation($"skipping recheck because it is to old {hint.Uuid}");
                 requestActivity?.SetTag("skiped", "true");
                 skipCount++;
+                CountHint(hint, "old");
                 return;
             }
             if (hint.ProvidedAt < DateTime.UtcNow - TimeSpan.FromSeconds(9))
@@ -222,6 +226,7 @@ public class HypixelBackgroundService : BackgroundService
                 logger.LogInformation($"skipping hint because it is to old {hint.Uuid} from {hint.hintSource}");
                 requestActivity?.SetTag("skiped", "true");
                 skipCount++;
+                CountHint(hint, "old");
                 if (skipCount >= elements.Length - 1)
                     cancelOnSkipToken.Cancel();
                 return;
@@ -233,6 +238,7 @@ public class HypixelBackgroundService : BackgroundService
             {
                 Console.WriteLine("rate limit reached, skip " + playerId);
                 requestActivity?.SetTag("skiped", "rate limit");
+                CountHint(hint, "busy");
                 return;
             }
 
@@ -241,9 +247,11 @@ public class HypixelBackgroundService : BackgroundService
                 if (string.IsNullOrEmpty(playerId) || playerId.Length != 32)
                 {
                     logger.LogError($"invalid player for {playerId}");
+                    CountHint(hint, "invalid");
                     return;
                 }
                 var admission = await hintGate.TryEnter(hint.hintSource, cancel);
+                CountHint(hint, HintMetrics.OutcomeFor(admission));
                 if (admission != HintAdmission.Granted)
                 {
                     OnHintNotSent(playerId, hint.hintSource, admission, requestActivity);
@@ -294,6 +302,8 @@ public class HypixelBackgroundService : BackgroundService
         lastRefusedLog = DateTime.UtcNow;
         logger.LogInformation("request limit reached, skipping hint for {player} from {source}", playerId, hintSource);
     }
+
+    private void CountHint(Hint hint, string outcome) => HintMetrics.Count(hint.hintSource, followUpOptions, outcome);
 
     private PlayerChecker CheckerFor(string key) => new(
         playerId => missingChecker.GetAuctionOfPlayer(playerId, key),
