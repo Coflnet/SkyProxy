@@ -1,4 +1,4 @@
-FROM mcr.microsoft.com/dotnet/sdk:10.0 AS build
+FROM mcr.microsoft.com/dotnet/sdk:10.0-noble@sha256:aff8e56307cc2389d1b07d60a2d9512402361d445be6e24630e1edf89ae50bcd AS build
 WORKDIR /build
 
 # Increment to bust Docker cache when upstream repos change
@@ -16,14 +16,16 @@ RUN dotnet publish -c Release -o /app \
     -p:TrimMode=partial \
     -p:ReadyToRun=true
 
-FROM mcr.microsoft.com/dotnet/aspnet:10.0-noble-chiseled
+FROM mcr.microsoft.com/dotnet/aspnet:10.0.16-noble@sha256:e4f02c02f087efd118ac2d279306df7ef2c686945dd9e42e53a5666564830cd7
+RUN apt-get update \
+    && apt-get install -y --only-upgrade --no-install-recommends libc6 libc-bin \
+    && rm -rf /var/lib/apt/lists/*
 WORKDIR /app
 
 COPY --from=build /app .
 
 ENV ASPNETCORE_URLS=http://+:8000
 
-# Chiseled image includes a pre-configured non-root 'app' user (uid 1654)
 USER app
 
 ENTRYPOINT ["dotnet", "SkyProxy.dll", "--hostBuilder:reloadConfigOnChange=false"]
