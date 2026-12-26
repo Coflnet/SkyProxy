@@ -12,9 +12,7 @@ using Microsoft.Extensions.DependencyInjection;
 using StackExchange.Redis;
 using Microsoft.EntityFrameworkCore;
 using RestSharp;
-using RedisRateLimiting;
 using Newtonsoft.Json;
-using System.Collections.Concurrent;
 using System.Threading.RateLimiting;
 using System.Diagnostics;
 using System.Collections.Generic;
@@ -45,7 +43,7 @@ public class HypixelBackgroundService : BackgroundService
     /// Auction producer for kafka
     /// </summary>
     public IProducer<string, SaveAuction> AuctionProducer;
-    private ConcurrentDictionary<string, RedisConcurrencyRateLimiter<string>> rateLimiters = new();
+    private readonly PlayerLeases playerLeases;
     public HypixelBackgroundService(IConfiguration config,
                                     ILogger<HypixelBackgroundService> logger,
                                     IServiceScopeFactory scopeFactory,
@@ -64,6 +62,7 @@ public class HypixelBackgroundService : BackgroundService
         this.logger = logger;
         this.scopeFactory = scopeFactory;
         this.redis = redis;
+        playerLeases = new PlayerLeases(redis);
         this.missingChecker = missingChecker;
         this.kafkaCreator = kafkaCreator;
         this.activitySource = activitySource;
@@ -340,19 +339,7 @@ public class HypixelBackgroundService : BackgroundService
         await keyRetriever.InvalidateKey("hypixel", key);
     }
 
-    public async Task<RateLimitLease> GetLeaseFor(string playerId)
-    {
-        var rateLimiter = rateLimiters.GetOrAdd(playerId, (m) => new RedisConcurrencyRateLimiter<string>(m, new()
-        {
-            QueueLimit = 1,
-            ConnectionMultiplexerFactory = () => redis,
-            PermitLimit = 1,
-            TryDequeuePeriod = TimeSpan.FromSeconds(1.0)
-        }));
-        var timeoutToken = new CancellationTokenSource(TimeSpan.FromSeconds(30)).Token;
-        var lease = await rateLimiter.AcquireAsync(1, timeoutToken).ConfigureAwait(false);
-        return lease;
-    }
+    public Task<RateLimitLease> GetLeaseFor(string playerId) => playerLeases.Acquire(playerId);
 
     /// <summary>
     /// Gets a key and validates it with one request while there is none yet (at startup and after an invalidation).
