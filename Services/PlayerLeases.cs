@@ -10,13 +10,13 @@ namespace Coflnet.Sky.Proxy.Services;
 /// <summary>
 /// Allows one request per player at a time across all instances, one more may wait.
 /// </summary>
-public class PlayerLeases(IConnectionMultiplexer redis)
+public class PlayerLeases(IConnectionMultiplexer redis, TimeSpan? maxWait = null)
 {
     /// <summary>
     /// The limiter ignores entries older than a minute, so forgetting them later changes nothing.
     /// </summary>
     internal static readonly TimeSpan Retention = TimeSpan.FromMinutes(5);
-    private static readonly TimeSpan MaxWait = TimeSpan.FromSeconds(30);
+    private readonly TimeSpan maxWait = maxWait ?? TimeSpan.FromSeconds(30);
 
     /// <summary>
     /// Waits for the lease of <paramref name="playerId"/>. Dispose the lease to let the next request go.
@@ -32,10 +32,15 @@ public class PlayerLeases(IConnectionMultiplexer redis)
             PermitLimit = 1,
             TryDequeuePeriod = TimeSpan.FromSeconds(1.0)
         });
-        using var timeout = new CancellationTokenSource(MaxWait);
+        using var timeout = new CancellationTokenSource(maxWait);
         try
         {
             return await limiter.AcquireAsync(1, timeout.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            FreeWaitingPlace(playerId);
+            throw;
         }
         finally
         {
@@ -43,12 +48,22 @@ public class PlayerLeases(IConnectionMultiplexer redis)
         }
     }
 
+    /// <summary>
+    /// The disposed limiter can't take its request out of the queue any more. There is only one place in it.
+    /// </summary>
+    private void FreeWaitingPlace(string playerId) =>
+        redis.GetDatabase().KeyDelete(KeyOf(playerId) + ":q", CommandFlags.FireAndForget);
+
     private void ForgetLater(string playerId)
     {
         var db = redis.GetDatabase();
-        // names used by RedisRateLimiting, which never removes the counters
-        var key = $"rl:cc:{{{playerId}}}";
+        var key = KeyOf(playerId);
         foreach (var name in new[] { key, key + ":q", key + ":stats" })
             db.KeyExpire(name, Retention, flags: CommandFlags.FireAndForget);
     }
+
+    /// <summary>
+    /// Name used by RedisRateLimiting, which never removes its counters.
+    /// </summary>
+    private static string KeyOf(string playerId) => $"rl:cc:{{{playerId}}}";
 }

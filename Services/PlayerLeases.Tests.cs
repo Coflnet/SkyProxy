@@ -15,12 +15,13 @@ public class PlayerLeasesTests
     private const string Key = "rl:cc:{" + Player + "}";
     private Mock<IDatabase> db;
     private PlayerLeases leases;
+    private Mock<IConnectionMultiplexer> redis;
 
     [SetUp]
     public void Setup()
     {
         db = new Mock<IDatabase>();
-        var redis = new Mock<IConnectionMultiplexer>();
+        redis = new Mock<IConnectionMultiplexer>();
         redis.Setup(r => r.GetDatabase(It.IsAny<int>(), It.IsAny<object>())).Returns(db.Object);
         leases = new PlayerLeases(redis.Object);
         Answer(Reply(allowed: true));
@@ -59,6 +60,15 @@ public class PlayerLeasesTests
         Answer(Reply(queued: true), Reply(), Reply(allowed: true));
         using var lease = await leases.Acquire(Player);
         Assert.That(lease.IsAcquired, Is.True);
+    }
+
+    [Test]
+    public void GivingUpFreesTheWaitingPlace()
+    {
+        Answer(Reply(queued: true), Reply());
+        var impatient = new PlayerLeases(redis.Object, TimeSpan.FromMilliseconds(50));
+        Assert.That(async () => await impatient.Acquire(Player), Throws.InstanceOf<OperationCanceledException>());
+        db.Verify(d => d.KeyDelete((RedisKey)(Key + ":q"), CommandFlags.FireAndForget), Times.Once);
     }
 
     [Test]
